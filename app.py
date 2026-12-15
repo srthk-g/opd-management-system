@@ -110,7 +110,7 @@ def doctor_dashboard():
     db = get_db()
 
     appointments = db.execute(
-        "SELECT * FROM appointments"
+        "SELECT * FROM appointments WHERE doctor_id=?", (session["user_id"],)
     ).fetchall()
 
     return render_template(
@@ -235,7 +235,7 @@ def add_visit():
 
     if request.method == "POST":
 
-        patient_id = session["user_id"]
+        patient_id = request.form["patient_id"]
         doctor_id = session["user_id"]
         date = request.form["date"]
         diagnosis = request.form["diagnosis"]
