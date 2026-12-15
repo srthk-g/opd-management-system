@@ -1,8 +1,42 @@
 from flask import Flask, render_template, request, redirect, session
+from functools import wraps
+from datetime import timedelta
+import os
+import hmac
 import sqlite3
+from werkzeug.security import generate_password_hash, check_password_hash
 
 app = Flask(__name__)
-app.secret_key = "hospital_secret"
+_secret_key = os.environ.get("SECRET_KEY")
+if not _secret_key and os.environ.get("FLASK_ENV") == "production":
+    raise RuntimeError("SECRET_KEY must be configured in production.")
+app.secret_key = _secret_key or os.urandom(32)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("FLASK_ENV") == "production",
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+)
+
+def hash_password(password):
+    return generate_password_hash(password, method="scrypt")
+
+def verify_password(stored, password):
+    if not stored:
+        return False
+    if stored.startswith(("scrypt:", "pbkdf2:")):
+        return check_password_hash(stored, password)
+    return hmac.compare_digest(stored, password)
+
+def require_role(*roles):
+    def decorator(view):
+        @wraps(view)
+        def wrapped(*args, **kwargs):
+            if session.get("role") not in roles:
+                return redirect("/login")
+            return view(*args, **kwargs)
+        return wrapped
+    return decorator
 
 
 # DATABASE CONNECTION
@@ -29,14 +63,16 @@ def login():
 
         db = get_db()
 
-        user = db.execute(
-            "SELECT * FROM users WHERE user_id=? AND password=?",
-            (user_id, password)
-        ).fetchone()
-
-        if user:
-
-            role = user["role"].lower()
+        user = db.execute("SELECT * FROM users WHERE user_id=?", (user_id,)).fetchone()
+        if user and verify_password(user["password"], password):
+            if not user["password"].startswith(("scrypt:", "pbkdf2:")):
+                db.execute("UPDATE users SET password=? WHERE user_id=?", (hash_password(password), user_id))
+                db.commit()
+            session.clear()
+            session.permanent = True
+            session["user_id"] = user["user_id"]
+            session["role"] = user["role"].lower()
+            role = session["role"]
 
             if role == "patient":
                 return redirect("/patient_dashboard")
@@ -61,12 +97,14 @@ def logout():
 
 # PATIENT DASHBOARD
 @app.route("/patient_dashboard")
+@require_role("patient")
 def patient_dashboard():
     return render_template("patient_dashboard.html")
 
 
 # DOCTOR DASHBOARD
 @app.route("/doctor_dashboard")
+@require_role("doctor")
 def doctor_dashboard():
 
     db = get_db()
@@ -83,6 +121,7 @@ def doctor_dashboard():
 
 # INVENTORY DASHBOARD
 @app.route("/inventory_dashboard")
+@require_role("inventory")
 def inventory_dashboard():
 
     db = get_db()
@@ -130,7 +169,7 @@ def register_patient():
         # 🔹 INSERT LOGIN ACCOUNT
         db.execute(
             "INSERT INTO users (user_id, password, role) VALUES (?, ?, ?)",
-            (user_id, password, "patient")
+            (user_id, hash_password(password), "patient")
         )
 
         # 🔹 INSERT PATIENT DETAILS
@@ -148,6 +187,7 @@ def register_patient():
 
 # BOOK APPOINTMENT (FIXED)
 @app.route("/book_appointment", methods=["GET","POST"])
+@require_role("patient")
 def book_appointment():
 
     db = get_db()
@@ -156,7 +196,7 @@ def book_appointment():
 
     if request.method == "POST":
 
-        patient_id = request.form["patient_id"]
+        patient_id = session["user_id"]
         doctor_id = request.form["doctor_id"]
         appointment_date = request.form["appointment_date"]
         appointment_time = request.form["appointment_time"]
@@ -176,6 +216,7 @@ def book_appointment():
 
 # VIEW APPOINTMENTS
 @app.route("/appointments")
+@require_role("doctor")
 def appointments():
 
     db = get_db()
@@ -189,12 +230,13 @@ def appointments():
 
 # ADD VISIT
 @app.route("/add_visit", methods=["GET", "POST"])
+@require_role("doctor")
 def add_visit():
 
     if request.method == "POST":
 
-        patient_id = request.form["patient_id"]
-        doctor_id = request.form["doctor_id"]
+        patient_id = session["user_id"]
+        doctor_id = session["user_id"]
         date = request.form["date"]
         diagnosis = request.form["diagnosis"]
         treatment = request.form["treatment"]
@@ -215,6 +257,7 @@ def add_visit():
 
 # ADMIT PATIENT
 @app.route("/admit_patient", methods=["GET", "POST"])
+@require_role("inventory")
 def admit_patient():
 
     db = get_db()
@@ -247,6 +290,7 @@ def admit_patient():
     return render_template("admit_patient.html", beds=beds)
 
 @app.route("/view_medicines")
+@require_role("patient", "doctor", "inventory")
 def view_medicines():
 
     db = get_db()
@@ -259,6 +303,7 @@ def view_medicines():
 
 
 @app.route("/view_consumables")
+@require_role("patient", "doctor", "inventory")
 def view_consumables():
 
     db = get_db()
@@ -271,6 +316,7 @@ def view_consumables():
 
 
 @app.route("/update_stock", methods=["GET","POST"])
+@require_role("inventory")
 def update_stock():
 
     if request.method == "POST":
